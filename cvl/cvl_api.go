@@ -33,13 +33,32 @@ import (
 	cmn "github.com/Azure/sonic-mgmt-common/cvl/common"
 	custv "github.com/Azure/sonic-mgmt-common/cvl/custom_validation"
 	"github.com/Azure/sonic-mgmt-common/cvl/internal/yparser"
-	"github.com/go-redis/redis/v7"
 	"github.com/google/go-cmp/cmp"
 	toposort "github.com/philopon/go-toposort"
+	"github.com/redis/go-redis/v9"
 
 	//lint:ignore ST1001 This is safe to dot import for util package
 	. "github.com/Azure/sonic-mgmt-common/cvl/internal/util"
 	"github.com/antchfx/xmlquery"
+)
+
+// Re-export common types and constants for backwards compatibility
+type CVLEditConfigData = cmn.CVLEditConfigData
+type CVLValidateType = cmn.CVLValidateType
+type CVLOperation = cmn.CVLOperation
+
+const (
+	VALIDATE_NONE      = cmn.VALIDATE_NONE
+	VALIDATE_SYNTAX    = cmn.VALIDATE_SYNTAX
+	VALIDATE_SEMANTICS = cmn.VALIDATE_SEMANTICS
+	VALIDATE_ALL       = cmn.VALIDATE_ALL
+)
+
+const (
+	OP_NONE   = cmn.OP_NONE
+	OP_CREATE = cmn.OP_CREATE
+	OP_UPDATE = cmn.OP_UPDATE
+	OP_DELETE = cmn.OP_DELETE
 )
 
 var cvlErrorMap = map[CVLRetCode]string{
@@ -200,7 +219,6 @@ func ValidationSessOpen(dbAccess cmn.DBAccess) (*CVL, CVLRetCode) {
 }
 
 func ValidationSessClose(c *CVL) CVLRetCode {
-	c.yp.DestroyCache()
 	c = nil
 
 	return CVL_SUCCESS
@@ -233,12 +251,11 @@ func (c *CVL) ValidateIncrementalConfig(jsonData string) CVLRetCode {
 	defer c.yp.FreeNode(root)
 	if root == nil {
 		return CVL_SYNTAX_ERROR
-
 	}
 
-	errObj := c.yp.ValidateSyntax(root, nil)
-	if yparser.YP_SUCCESS != errObj.ErrCode {
-		return CVL_FAILURE
+	errObj, _ := c.validateSyntax(root, nil)
+	if CVL_SUCCESS != errObj.ErrCode {
+		return errObj.ErrCode
 	}
 
 	//Add and fetch entries if already exists in Redis
@@ -252,7 +269,7 @@ func (c *CVL) ValidateIncrementalConfig(jsonData string) CVLRetCode {
 
 	//Merge existing data for update syntax or checking duplicate entries
 	if existingData != nil {
-		if _, errObj = c.yp.MergeSubtree(root, existingData); errObj.ErrCode != yparser.YP_SUCCESS {
+		if _, err := c.yp.MergeSubtree(root, existingData); err.ErrCode != yparser.YP_SUCCESS {
 			return CVL_ERROR
 		}
 	}
@@ -313,7 +330,6 @@ func (c *CVL) ValidateEditConfig(cfgData []cmn.CVLEditConfigData) (cvlErr CVLErr
 		c.clearTmpDbCache()
 		c.yv.root = &xmlquery.Node{Type: xmlquery.DocumentNode}
 		c.depDataCache = make(DepDataCacheType)
-		c.yp.DestroyCache()
 	}()
 
 	var cvlErrObj CVLErrorInfo
@@ -517,8 +533,6 @@ func (c *CVL) ValidateEditConfig(cfgData []cmn.CVLEditConfigData) (cvlErr CVLErr
 				CVL_LOG(WARNING, "\nValidateEditConfig(): OP_CREATE - Err = %v ", err1)
 			}
 
-			c.yp.SetOperation("CREATE")
-
 		case cmn.OP_UPDATE:
 			n, err1 := c.dbAccess.Exists(cfgData[i].Key).Result()
 			if err1 != nil || n == 0 { //key must exists
@@ -537,8 +551,6 @@ func (c *CVL) ValidateEditConfig(cfgData []cmn.CVLEditConfigData) (cvlErr CVLErr
 				continue
 			}
 
-			c.yp.SetOperation("UPDATE")
-
 		case cmn.OP_DELETE:
 			n, err1 := c.dbAccess.Exists(cfgData[i].Key).Result()
 			if err1 != nil || n == 0 { //key must exists
@@ -550,8 +562,6 @@ func (c *CVL) ValidateEditConfig(cfgData []cmn.CVLEditConfigData) (cvlErr CVLErr
 				cvlErrObj.Keys = splitKeyComponents(tbl, key)
 				return cvlErrObj, CVL_SEMANTIC_KEY_NOT_EXIST
 			}
-
-			c.yp.SetOperation("DELETE")
 		}
 
 		yangListName := getRedisTblToYangList(tbl, key)
@@ -854,6 +864,13 @@ func (c *CVL) GetOrderedDepTables(yangModule, tableName string) ([]string, CVLRe
 		for _, tn := range tblLists {
 			for _, depTblName := range modelInfo.tableInfo[tn].dependentTables {
 				if tbl == depTblName {
+					toName, exists := dupEdgeCheck[depTblName]
+					if exists && (toName == redisTblTo) {
+						// Skip duplicate edge already added via leafref block.
+						// Duplicate AddEdge corrupts g.outputs index in go-toposort causing panic.
+						CVL_LOG(INFO_DEBUG, "GetOrderedDepTables(): Skipping duplicate edge %s -> %s", depTblName, redisTblTo)
+						continue
+					}
 					graph.AddNodes(depTblName)
 					graph.AddEdge(depTblName, redisTblTo)
 					dupEdgeCheck[depTblName] = redisTblTo

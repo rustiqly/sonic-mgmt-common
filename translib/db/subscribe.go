@@ -23,12 +23,19 @@ Package db implements a wrapper over the go-redis/redis.
 package db
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/Azure/sonic-mgmt-common/translib/tlerr"
 	"github.com/golang/glog"
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	subscriptionChannelSize   = 1000
+	channelDepthWarnThreshold = 100
 )
 
 // SKey is (TableSpec, Key, []SEvent) 3-tuples to be watched in a Transaction.
@@ -132,7 +139,6 @@ func iSubscribeDB(opt Options, skeys []*SKey, handler interface{}) (*DB, error) 
 
 	patterns := make([]string, 0, len(skeys))
 	patMap := make(map[string]([]int), len(skeys))
-	var s string
 
 	if !opt.IsWriteDisabled {
 		glog.Info("SubscribeDB: Setting IsWriteDisabled")
@@ -140,20 +146,12 @@ func iSubscribeDB(opt Options, skeys []*SKey, handler interface{}) (*DB, error) 
 	}
 
 	opt.IsSubscribeDB = true
+	opt.ForceNewRedisConnection = false
 
 	// NewDB
 	d, e := NewDB(opt)
 
 	if d.client == nil {
-		goto SubscribeDBExit
-	}
-
-	// Make sure that the DB is configured for key space notifications
-	// Optimize with LUA scripts to atomically add "Kgshxe".
-	s, e = d.client.ConfigSet("notify-keyspace-events", "AKE").Result()
-
-	if e != nil {
-		glog.Error("SubscribeDB: ConfigSet(): e: ", e, " s: ", s)
 		goto SubscribeDBExit
 	}
 
@@ -169,7 +167,7 @@ func iSubscribeDB(opt Options, skeys []*SKey, handler interface{}) (*DB, error) 
 
 	glog.Info("SubscribeDB: patterns: ", patterns)
 
-	d.sPubSub = d.client.PSubscribe(patterns[:]...)
+	d.sPubSub = d.client.PSubscribe(context.Background(), patterns[:]...)
 
 	if d.sPubSub == nil {
 		glog.Error("SubscribeDB: PSubscribe() nil: pats: ", patterns)
@@ -180,7 +178,7 @@ func iSubscribeDB(opt Options, skeys []*SKey, handler interface{}) (*DB, error) 
 	d.sOnCCacheDB = d.Opts.SDB
 
 	// Wait for confirmation, of channel creation
-	_, e = d.sPubSub.Receive()
+	_, e = d.sPubSub.Receive(context.Background())
 
 	if e != nil {
 		glog.Error("SubscribeDB: Receive() fails: e: ", e)
@@ -193,9 +191,16 @@ func iSubscribeDB(opt Options, skeys []*SKey, handler interface{}) (*DB, error) 
 
 	// Start a goroutine to read messages and call handler.
 	go func() {
-		for msg := range d.sPubSub.Channel() {
-			if glog.V(4) {
-				glog.Info("SubscribeDB: msg: ", msg)
+		maxchandepth := 0
+		pschan := d.sPubSub.Channel(redis.WithChannelSize(subscriptionChannelSize))
+		for msg := range pschan {
+			glog.V(3).Info("SubscribeDB: msg: ", msg)
+			curdepth := len(pschan)
+			if curdepth > maxchandepth {
+				maxchandepth = curdepth
+				if maxchandepth > channelDepthWarnThreshold {
+					glog.V(1).Infof("Max observed depth for len(pschan): %d", maxchandepth)
+				}
 			}
 
 			// Should this be a goroutine, in case each notification CB

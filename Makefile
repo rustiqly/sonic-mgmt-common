@@ -23,6 +23,8 @@ BUILD_DIR := build
 GOPATH ?= /tmp/go
 GO     ?= /usr/local/go/bin/go
 
+REDISCONN_GO = redisconn/dial.go
+
 GO_MOD     = go.mod
 GO_DEPS    = vendor/.done
 GO_PATCHES = $(shell find patches -type f)
@@ -35,10 +37,25 @@ all: models cvl translib
 $(GO_MOD):
 	$(GO) mod init github.com/Azure/sonic-mgmt-common
 
-$(GO_DEPS): $(GO_MOD) $(GO_PATCHES)
+$(GO_DEPS): $(GO_MOD) $(GO_PATCHES) $(REDISCONN_GO)
+	@# Run go mod tidy only if installed Go >= go.mod's go directive
+	@GO_MOD_VER=$$(sed -n 's/^go //p' go.mod) && \
+	 GO_CUR_VER=$$($(GO) env GOVERSION | sed 's/go//') && \
+	 if printf '%s\n' "$$GO_MOD_VER" "$$GO_CUR_VER" | sort -V | head -1 | grep -qx "$$GO_MOD_VER"; then \
+	   echo "Running go mod tidy (Go $$GO_CUR_VER >= go.mod $$GO_MOD_VER)"; \
+	   $(GO) mod tidy; \
+	 else \
+	   echo "Skipping go mod tidy (Go $$GO_CUR_VER < go.mod $$GO_MOD_VER)"; \
+	 fi
 	$(GO) mod vendor
 	patches/apply.sh vendor
 	touch  $@
+
+.PHONY: FORCE
+FORCE:
+
+$(REDISCONN_GO): /usr/share/swss/go/redisconn/dial.go FORCE
+	cmp -s $< $@ || install -D -m 644 $< $@
 
 go-deps: $(GO_DEPS)
 
